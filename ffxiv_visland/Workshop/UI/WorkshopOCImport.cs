@@ -27,6 +27,12 @@ public unsafe class WorkshopOCImport {
     private readonly List<Func<bool>> _pendingActions = [];
     private int _loadedSeason;
     private bool _loadedNextWeek;
+    private NextWeekFavourPlanner.Plan? _nextWeekPlan;
+    private IEnumerator<bool>? _nextWeekOperation;
+    private long _nextWeekOperationDeadline;
+    private long _nextWeekPlanWeek;
+    private string? _nextWeekStatus;
+    private bool _applyingNextWeekPlan;
 
     public WorkshopOCImport() {
         _config = Service.Config.Get<WorkshopConfig>();
@@ -38,13 +44,43 @@ public unsafe class WorkshopOCImport {
         _favourReader = new(_botNames);
     }
 
-    public void Update() {
+    public void Update(bool agendaOpen) {
         var numDone = _pendingActions.TakeWhile(f => f()).Count();
         _pendingActions.RemoveRange(0, numDone);
+
+        if (_nextWeekOperation == null)
+            return;
+        if (!agendaOpen) {
+            CancelNextWeekOperation();
+            _nextWeekStatus = Loc.Tr("The workshop closed. Run the operation again when it is open.", "工坊界面已关闭。请重新打开后再试。");
+            return;
+        }
+        try {
+            if (Environment.TickCount64 >= _nextWeekOperationDeadline)
+                throw new InvalidOperationException(_applyingNextWeekPlan
+                    ? Loc.Tr("Timed out checking next week's workshop agenda. No entries were submitted.", "核对下周工坊日程超时，未提交排班。")
+                    : Loc.Tr("Timed out reading next week's requests. Open the furball's requests and try again.", "读取下周委托超时。请先打开猫耳小员的委托界面，再试一次。"));
+            if (_nextWeekOperation.MoveNext())
+                return;
+        }
+        catch (InvalidOperationException ex) {
+            _nextWeekStatus = ex.Message;
+            Service.Log.Warning($"Next-week favour {(_applyingNextWeekPlan ? "application" : "planning")}: {ex.Message}");
+        }
+        catch (Exception ex) {
+            _nextWeekStatus = ex.Message;
+            Service.Log.Error(ex, "Unexpected error in next-week favour operation");
+        }
+        CancelNextWeekOperation();
+    }
+
+    public void CancelNextWeekOperation() {
+        _nextWeekOperation?.Dispose();
+        _nextWeekOperation = null;
     }
 
     public void Draw() {
-        using var globalDisable = ImRaii.Disabled(_pendingActions.Count > 0);
+        using var globalDisable = ImRaii.Disabled(_pendingActions.Count > 0 || _nextWeekOperation != null);
 
         var thisSeason = _seasonDB.CurrentSeason(false);
         var nextSeason = _seasonDB.CurrentSeason(true);
@@ -83,6 +119,10 @@ public unsafe class WorkshopOCImport {
         ImGui.TextWrapped(Loc.Tr(
             "If the sheet uses '3x ...' and you want to keep workshop 4 for favours, enable 'Ignore 4th Workshop' before applying.",
             "如果排班表写的是“3×……”，并且想把第 4 工坊留给特供，请在应用前勾选“忽略第 4 工坊”。"));
+
+        DrawNextWeekFavourPlanner();
+        if (_nextWeekPlan != null)
+            return;
 
         if (Recommendations.Empty)
             return;
@@ -164,6 +204,8 @@ public unsafe class WorkshopOCImport {
         try {
             Recommendations = _parser.ParseRecs(ImGui.GetClipboardText());
             _loadedSeason = 0;
+            _nextWeekPlan = null;
+            _nextWeekStatus = null;
         }
         catch (Exception ex) {
             ReportError(Loc.Format("Error: {0}", "错误：{0}", ex.Message), silent);
@@ -201,8 +243,126 @@ public unsafe class WorkshopOCImport {
             : FavourIntegration.Apply(baseRecs, _config.FavourMode, favours.Value, _craftSheet, _seasonDB.RestCycles(season));
         _loadedSeason = season;
         _loadedNextWeek = nextWeek;
+        _nextWeekPlan = null;
+        _nextWeekStatus = null;
         Service.Log.Info($"Loaded workshop season {season} (favour mode {_config.FavourMode})");
     }
+
+    private void DrawNextWeekFavourPlanner() {
+        if (ImGui.Button(Loc.Tr("Plan next week's favours", "规划下周委托"))) {
+            _nextWeekPlan = null;
+            _nextWeekStatus = Loc.Tr("Reading next week's requests…", "正在读取下周委托……");
+            StartNextWeekOperation(PlanNextWeekFavours());
+        }
+        ImGuiComponents.HelpMarker(Loc.Tr(
+            "Uses the imported clipboard schedule, or next week's archive if none was imported. Keeps the first two workshops and uses workshop 3 on the last production day only if workshop 4 cannot meet the targets.",
+            "优先使用已导入的剪贴板排班，否则使用下周历史排班。保留第 1、2 工坊。仅在第 4 工坊排不满时，借用最后一个生产日的第 3 工坊。"));
+        if (_nextWeekStatus != null)
+            ImGui.TextWrapped(_nextWeekStatus);
+        if (_nextWeekPlan is not { } plan)
+            return;
+
+        for (var i = 0; i < plan.FavourIds.Length; ++i) {
+            var target = FavourIntegration.FavourTargets[i];
+            var projected = plan.Projected[i];
+            var text = Loc.Format("{0}: projected {1} / {2}", "{0}：预计 {1} / {2}", CraftName(plan.FavourIds[i]), projected, target);
+            if (projected < target)
+                text += Loc.Format(" (short by {0})", "（还差 {0}）", target - projected);
+            ImGui.TextUnformatted(text);
+        }
+        ImGui.TextWrapped(Loc.Tr(
+            "Applies only to next week. Existing matching entries are kept. If the game has conflicting entries or rest days, application stops before writing.",
+            "仅应用到下周。游戏里相同的条目会保留，如果已有条目或休息日冲突，会在写入前停止。"));
+
+        using (ImRaii.Disabled(!plan.Complete || _nextWeekPlanWeek != WorkshopUtils.CurrentWeek().index)) {
+            if (ImGui.Button(Loc.Tr("Apply next week's favour plan", "应用下周委托排班"))) {
+                _nextWeekStatus = Loc.Tr("Checking existing next-week entries…", "正在核对下周已有排班……");
+                StartNextWeekOperation(ApplyNextWeekPlan(plan), applying: true);
+            }
+        }
+        ImGui.SameLine();
+        if (ImGui.Button(Loc.Tr("Close preview", "关闭预览"))) {
+            _nextWeekPlan = null;
+            _nextWeekStatus = null;
+            return;
+        }
+        DrawNextWeekChanges(plan);
+    }
+
+    private void StartNextWeekOperation(IEnumerable<bool> operation, bool applying = false) {
+        _applyingNextWeekPlan = applying;
+        _nextWeekOperationDeadline = Environment.TickCount64 + 20_000;
+        _nextWeekOperation = operation.GetEnumerator();
+    }
+
+    private IEnumerable<bool> PlanNextWeekFavours() {
+        if (WorkshopUtils.GetMaxWorkshops() != 4)
+            throw new InvalidOperationException(Loc.Tr("This planner requires four unlocked workshops.", "需要解锁四座工坊才能使用此规划。"));
+
+        var week = WorkshopUtils.CurrentWeek().index;
+        var imported = _loadedSeason == 0 && !Recommendations.Empty;
+        var source = imported ? Recommendations : _seasonDB.BuildRecs(_seasonDB.CurrentSeason(true));
+        _favourReader.RequestFavoursIfNeeded();
+        while (!_favourReader.IsReady())
+            yield return false;
+        if (WorkshopUtils.CurrentWeek().index != week)
+            throw new InvalidOperationException(Loc.Tr("The week changed. Plan again.", "周次已变化，请重新规划。"));
+
+        // Credit the schedule that will actually be applied, rather than the game's existing
+        // scheduled totals, which could count a different plan or count matching entries twice.
+        var favours = _favourReader.ReadFavourState(nextWeek: true, includeScheduled: false);
+        var rank = WorkshopUtils.GetIslandRank();
+        var rows = _craftSheet.Where(r => r.RowId != 0 && r.CraftingTime is 4 or 6 or 8 && r.LevelReq <= rank).ToDictionary(r => r.RowId);
+        for (var i = 0; i < favours.CraftObjectIds.Length; ++i) {
+            if (!rows.TryGetValue(favours.CraftObjectIds[i], out var row) || row.CraftingTime != 4 + 2 * i)
+                throw new InvalidOperationException(Loc.Tr("The game did not return a valid set of next-week requests.", "游戏未返回有效的下周委托道具。"));
+        }
+        var crafts = rows.ToDictionary(r => r.Key,
+            r => new NextWeekFavourPlanner.Craft(r.Key, r.Value.CraftingTime, r.Value.Value * favours.Popularity.Multiplier(r.Key)));
+        var planner = new NextWeekFavourPlanner(crafts, (a, b) => WorkshopSolver.IsLinked(rows[a], rows[b]), favours.CraftObjectIds);
+        _nextWeekPlan = planner.Build(source, favours.CompletedCounts, reserveFourth: imported);
+        _nextWeekPlanWeek = week;
+        _nextWeekStatus = imported
+            ? Loc.Tr("Base schedule: clipboard import for next week.", "基础排班：将剪贴板导入的方案用于下周。")
+            : Loc.Tr("Base schedule: next week's OC archive.", "基础排班：下周 OC 历史排班。");
+    }
+
+    private IEnumerable<bool> ApplyNextWeekPlan(NextWeekFavourPlanner.Plan plan) {
+        if (_nextWeekPlanWeek != WorkshopUtils.CurrentWeek().index
+            || !_favourReader.ReadFavourState(nextWeek: true, includeScheduled: false).CraftObjectIds.SequenceEqual(plan.FavourIds))
+            throw new InvalidOperationException(Loc.Tr("The next-week requests changed. Generate a new plan.", "下周委托已变化，请重新规划。"));
+        foreach (var step in NextWeekScheduleApplier.Apply(plan.Schedule, id => _craftSheet.GetRow(id).CraftingTime,
+            cycle => _nextWeekStatus = Loc.Format("Checking next week's cycle {0}…", "正在核对下周第 {0} 周期……", cycle)))
+            yield return step;
+        _nextWeekStatus = Loc.Tr("Submitted. Check next week's agenda in game.", "排班已提交，请核对游戏里下周的日程。");
+    }
+
+    private void DrawNextWeekChanges(NextWeekFavourPlanner.Plan plan) {
+        using var details = ImRaii.Child("NextWeekFavourDetails");
+        foreach (var ((cycle, day), (_, originalDay)) in plan.Schedule.Enumerate().Zip(plan.Original.Enumerate())) {
+            for (var workshop = 2; workshop < 4; ++workshop) {
+                var original = originalDay.Workshops[workshop].Slots;
+                var proposed = day.Workshops[workshop].Slots;
+                if (workshop == 2 && original.SequenceEqual(proposed))
+                    continue;
+
+                ImGui.Separator();
+                ImGui.TextUnformatted(Loc.Format("Cycle {0}, workshop {1}", "第 {0} 周期 · 第 {1} 工坊", cycle, workshop + 1));
+                foreach (var slot in original.Except(proposed))
+                    DrawChange(slot, Loc.Tr("Remove", "移出"));
+                foreach (var slot in proposed)
+                    DrawChange(slot, original.Contains(slot) ? Loc.Tr("Keep", "保留") : Loc.Tr("Add", "新增"));
+            }
+        }
+    }
+
+    private void DrawChange(WorkshopSolver.SlotRec slot, string change) {
+        var duration = _craftSheet.GetRow(slot.CraftObjectId).CraftingTime;
+        ImGui.TextUnformatted(Loc.Format("{0}: +{1:00}h {2} ({3}h)", "{0} · 周期开始后 {1:00} 小时 · {2}（{3} 小时）",
+            change, slot.Slot, CraftName(slot.CraftObjectId), duration));
+    }
+
+    private string CraftName(uint id) => _craftSheet.GetRow(id).Item.Value.Name.ToString();
 
     private void DrawCycleRecommendations() {
         var tableFlags = ImGuiTableFlags.RowBg | ImGuiTableFlags.NoKeepColumnsVisible;

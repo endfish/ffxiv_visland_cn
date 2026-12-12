@@ -75,16 +75,18 @@ public static unsafe class WorkshopUtils {
         MJIManager.Instance()->RequestFavorData();
     }
 
-    public static int GetMaxWorkshops() {
+    public static int GetIslandRank() {
         var mji = MJIManager.Instance();
-        return mji == null ? 0 : mji->IslandState.CurrentRank switch {
-            < 3 => 0,
-            < 6 => 1,
-            < 8 => 2,
-            < 14 => 3,
-            _ => 4,
-        };
+        return mji == null ? 0 : mji->IslandState.CurrentRank;
     }
+
+    public static int GetMaxWorkshops() => GetIslandRank() switch {
+        < 3 => 0,
+        < 6 => 1,
+        < 8 => 2,
+        < 14 => 3,
+        _ => 4,
+    };
 
     public static List<int> GetCurrentRestCycles() {
         var restDays1 = MJIManager.Instance()->CraftworksRestDays[0];

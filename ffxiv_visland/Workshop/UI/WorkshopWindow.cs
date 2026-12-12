@@ -20,7 +20,7 @@ unsafe class WorkshopWindow : UIAttachedWindow {
         var agent = AgentMJICraftSchedule.Instance();
         IsOpen &= agent != null && agent->Data != null;
 
-        _oc.Update();
+        _oc.Update(IsOpen);
     }
 
     public override void Draw() {
@@ -50,6 +50,8 @@ unsafe class WorkshopWindow : UIAttachedWindow {
         if (_config.AutoImport)
             _oc.LoadSeasonRecs(false, silent: true);
     }
+
+    public override void Dispose() => _oc.CancelNextWeekOperation();
 
     private void DrawSettings() {
         if (ImGui.Checkbox(Loc.Tr("Automatically select next cycle on open", "打开时自动切到下一周期"), ref _config.AutoOpenNextDay))
