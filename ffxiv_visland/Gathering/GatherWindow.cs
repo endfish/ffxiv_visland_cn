@@ -10,6 +10,7 @@ using Newtonsoft.Json;
 using System;
 using System.Collections.Generic;
 using System.Data;
+using System.Globalization;
 using System.Linq;
 using System.Numerics;
 using visland.Helpers;
@@ -34,6 +35,9 @@ public class GatherWindow : Window {
 
     private string searchString = string.Empty;
     private readonly List<Route> _filteredRoutes = [];
+    private bool _searchChanged;
+    private readonly HashSet<string> _openGroups = [];
+    private HashSet<string> _preSearchOpenGroups = [];
     private List<Route> VisibleRoutes => searchString.Length > 0 ? _filteredRoutes : RouteDB.Routes;
     private FontAwesomeIcon PlayIcon => Exec.CurrentRoute != null && !Exec.Paused ? FontAwesomeIcon.Pause : FontAwesomeIcon.Play;
     private string PlayTooltip => Exec.CurrentRoute == null ? Loc.Tr("Start Route", "开始路线") : Exec.Paused ? Loc.Tr("Resume Route", "继续路线") : Loc.Tr("Pause Route", "暂停路线");
@@ -132,23 +136,50 @@ public class GatherWindow : Window {
             ImGui.SameLine();
             RapidImport();
 
+            var groups = GetGroups(RouteDB, true);
             ImGui.TextV(Loc.Tr("Search: ", "搜索："));
             ImGui.SameLine();
             ImGui.SetNextItemWidth(-1);
-            if (ImGui.InputText("###RouteSearch", ref searchString, 500))
+            var wasSearching = searchString.Length > 0;
+            if (ImGui.InputText("###RouteSearch", ref searchString, 500)) {
+                if (!wasSearching) // restored when the search is cleared
+                    _preSearchOpenGroups = [.. _openGroups];
+                _searchChanged = true;
                 RefreshFilteredRoutes();
+            }
 
             ImGui.Separator();
 
             using (ImRaii.Child("routes")) {
-                var groups = GetGroups(RouteDB, true);
+                var searching = searchString.Length > 0;
+                var matchCounts = searching ? VisibleRoutes.GroupBy(r => r.Group).ToDictionary(g => g.Key, g => g.Count()) : null;
+                if (!searching)
+                    _openGroups.Clear();
+
                 foreach (var group in groups) {
-                    foreach (var _ in _tree.Node($"{DisplayGroup(group)}###{groups.IndexOf(group)}", contextMenu: () => ContextMenuGroup(group))) {
+                    var matches = matchCounts?.GetValueOrDefault(group) ?? 0;
+                    if (_searchChanged) // open groups with hits, or restore the pre-search layout
+                        ImGui.SetNextItemOpen(searching ? matches > 0 : _preSearchOpenGroups.Contains(group), ImGuiCond.Always);
+                    var groupLabel = DisplayGroup(group);
+                    if (searching)
+                        groupLabel = $"{groupLabel} ({matches})";
+                    var groupColor = searching && matches == 0 ? ImGui.GetColorU32(ImGuiCol.TextDisabled) : 0xffffffff;
+                    foreach (var _ in _tree.Node($"{groupLabel}###{groups.IndexOf(group)}", color: groupColor, contextMenu: () => ContextMenuGroup(group))) {
+                        if (!searching)
+                            _openGroups.Add(group);
                         for (var i = 0; i < VisibleRoutes.Count; i++) {
                             var route = VisibleRoutes[i];
                             var routeGroup = string.IsNullOrEmpty(route.Group) ? "None" : route.Group;
                             if (routeGroup == group) {
-                                if (ImGui.Selectable($"{route.Name} ({Loc.Format("{0} steps", "{0} 步", route.Waypoints.Count)})###{i}", i == selectedRouteIndex))
+                                var routeName = route.Name ?? string.Empty;
+                                var routeLabel = $"{routeName} ({Loc.Format("{0} steps", "{0} 步", route.Waypoints.Count)})";
+                                if (searching) { // label drawn by hand so the match can be colored
+                                    var textPos = ImGui.GetCursorScreenPos();
+                                    if (ImGui.Selectable($"###{i}", i == selectedRouteIndex, ImGuiSelectableFlags.None, new Vector2(0, ImGui.GetTextLineHeight())))
+                                        selectedRouteIndex = i;
+                                    DrawHighlightedLabel(textPos, routeLabel, routeName.Length);
+                                }
+                                else if (ImGui.Selectable($"{routeLabel}###{i}", i == selectedRouteIndex))
                                     selectedRouteIndex = i;
                                 //if (ImRaii.ContextPopup($"{route.Name}{i}"))
                                 //{
@@ -159,6 +190,7 @@ public class GatherWindow : Window {
                         }
                     }
                 }
+                _searchChanged = false;
             }
         }
     }
@@ -168,7 +200,42 @@ public class GatherWindow : Window {
         if (searchString.Length == 0)
             return;
 
-        _filteredRoutes.AddRange(RouteDB.Routes.Where(route => route.Name.Contains(searchString, StringComparison.CurrentCultureIgnoreCase) || route.Group.Contains(searchString, StringComparison.CurrentCultureIgnoreCase)));
+        _filteredRoutes.AddRange(RouteDB.Routes.Where(route =>
+            (route.Name ?? string.Empty).Contains(searchString, StringComparison.CurrentCultureIgnoreCase)
+            || route.Group.Contains(searchString, StringComparison.CurrentCultureIgnoreCase)
+            || DisplayGroup(route.Group).Contains(searchString, StringComparison.CurrentCultureIgnoreCase)));
+    }
+
+    // only the first searchableLength chars get matched, so the "(x steps)" suffix never lights up
+    private void DrawHighlightedLabel(Vector2 pos, string label, int searchableLength) {
+        var drawList = ImGui.GetWindowDrawList();
+        var textColor = ImGui.GetColorU32(ImGuiCol.Text);
+        var matchColor = ImGui.GetColorU32(ImGuiColors.ParsedGold);
+        var underlineY = pos.Y + ImGui.GetTextLineHeight();
+
+        void Segment(string text, bool match) {
+            if (text.Length == 0) return;
+            var width = ImGui.CalcTextSize(text).X;
+            drawList.AddText(pos, match ? matchColor : textColor, text);
+            if (match)
+                drawList.AddLine(new Vector2(pos.X, underlineY), new Vector2(pos.X + width, underlineY), matchColor);
+            pos.X += width;
+        }
+
+        var cursor = 0;
+        var comparison = CultureInfo.CurrentCulture.CompareInfo;
+        while (cursor < searchableLength) {
+            var remaining = label.AsSpan(cursor, searchableLength - cursor);
+            var matchOffset = comparison.IndexOf(remaining, searchString.AsSpan(), CompareOptions.IgnoreCase, out var matchLength);
+            if (matchOffset < 0 || matchLength == 0)
+                break;
+
+            var matchStart = cursor + matchOffset;
+            Segment(label[cursor..matchStart], false);
+            Segment(label.Substring(matchStart, matchLength), true);
+            cursor = matchStart + matchLength;
+        }
+        Segment(label[cursor..], false);
     }
 
     internal static bool RapidImportEnabled = false;
